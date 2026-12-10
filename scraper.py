@@ -168,10 +168,12 @@ class ScraperEngine:
         amzn_action = headers.get("x-amzn-waf-action", headers.get("X-Amzn-Waf-Action", "")).lower()
 
         if waf_action == "block":
-            # If a previously cached token expired (403, non-CAPTCHA), invalidate and refresh via Tier 2 once
-            if clearance and status_code == 403 and amzn_action != "captcha":
-                self.waf_store.invalidate(domain, self.proxy_url)
-                return None, status_code, byte_count, content_type, "Cached WAF token rejected (403); refreshing via Tier 2.", True
+            # Escalate Tier 1 403s or AWS WAF CAPTCHA (e.g. HTTP 405) to real Chrome (Tier 2),
+            # since AWS WAF often serves a silent JS challenge or 200 to a real browser.
+            if status_code == 403 or amzn_action == "captcha":
+                if clearance:
+                    self.waf_store.invalidate(domain, self.proxy_url)
+                return None, status_code, byte_count, content_type, f"Tier 1 got {status_code}/{amzn_action or 'block'}; escalating to Tier 2.", True
             return None, status_code, byte_count, content_type, waf_msg, False
 
         if waf_action == "escalate":

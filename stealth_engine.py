@@ -86,13 +86,30 @@ class StealthBrowserEngine:
             headers = {k.lower(): v for k, v in (response.headers.items() if response else [])}
             waf_action = headers.get("x-amzn-waf-action", "").lower()
 
+            # Case 0: Immediate firewall block (403/429) with no solvable challenge
+            if status_code in (403, 429) and waf_action not in ("challenge", "captcha"):
+                self.session_store.invalidate(domain, self.proxy_url)
+                return self._blocked_payload(url, status_code, f"HTTP {status_code} returned by target firewall.")
+
             # Case 1: Hard CAPTCHA triggered
             if waf_action == "captcha":
                 if not self.headless and manual_captcha_wait_sec > 0:
                     logger.warning("AWS WAF CAPTCHA detected on %s. Waiting %.0fs for manual solve...", url, manual_captcha_wait_sec)
+                    nav_statuses: list[int] = []
+                    page.on(
+                        "response",
+                        lambda resp: nav_statuses.append(resp.status)
+                        if resp.request.is_navigation_request()
+                        else None,
+                    )
                     solved = await self._wait_for_aws_token(url, manual_captcha_wait_sec)
                     if not solved:
                         return self._blocked_payload(url, status_code, "AWS WAF CAPTCHA timed out before solve.")
+                    try:
+                        await page.wait_for_load_state("networkidle", timeout=10000)
+                    except Exception:
+                        await page.wait_for_timeout(1500)
+                    status_code = nav_statuses[-1] if nav_statuses else 200
                 else:
                     return self._blocked_payload(url, status_code, "AWS WAF CAPTCHA required (set STEALTH_HEADLESS=false & manual_captcha_wait_sec > 0 or wire a solver API).")
 
@@ -121,7 +138,7 @@ class StealthBrowserEngine:
             raw_cookies = await self._context.cookies([url])
             cookie_map = {c["name"]: c["value"] for c in raw_cookies}
 
-            if cookie_map:
+            if cookie_map and 200 <= status_code < 400:
                 self.session_store.set(
                     domain=domain,
                     cookies=cookie_map,
