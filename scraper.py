@@ -3,12 +3,12 @@ from collections import deque
 import hashlib
 import json
 import logging
+import os
 from typing import Any, Optional, Tuple
 from urllib.parse import urljoin, urlparse, urldefrag
 
 from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
-from playwright.async_api import Browser, Playwright, async_playwright
 import trafilatura
 
 from schemas import CrawlRequest, CrawlResponse, CrawlStats, ScrapeResponse, Settings
@@ -19,7 +19,9 @@ from security import (
     inspect_waf_status,
     validate_url,
 )
+from stealth_engine import StealthBrowserEngine, load_stealth_settings
 from storage import StorageManager
+from waf_session import WafSessionStore, jitter_sleep
 
 logger = logging.getLogger(__name__)
 
@@ -90,30 +92,37 @@ class ScraperEngine:
     def __init__(self, settings: Settings, storage: StorageManager) -> None:
         self.settings = settings
         self.storage = storage
-        self._playwright: Optional[Playwright] = None
-        self._browser: Optional[Browser] = None
+
+        stealth_cfg = load_stealth_settings()
+        self.proxy_url: Optional[str] = stealth_cfg["proxy_url"]
+        self.manual_captcha_wait_sec: float = float(os.getenv("MANUAL_CAPTCHA_WAIT_SEC", "0"))
+
+        self.waf_store = WafSessionStore(default_ttl_sec=1200)
+        self.stealth_engine = StealthBrowserEngine(
+            profile_dir=stealth_cfg["profile_dir"],
+            headless=stealth_cfg["headless"],
+            proxy_url=self.proxy_url,
+            session_store=self.waf_store,
+        )
+        self._stealth_ready = False
 
     @property
     def playwright_available(self) -> bool:
-        return self._browser is not None and self._browser.is_connected()
+        return self._stealth_ready and self.stealth_engine._context is not None
 
     async def start(self) -> None:
-        """Launch a single shared ARM64 Chromium instance for Tier 2 fallback."""
+        """Launch a single persistent Patchright Chrome context for Tier 2 stealth fallback."""
         try:
-            self._playwright = await async_playwright().start()
-            self._browser = await self._playwright.chromium.launch(headless=True)
-            logger.info("Playwright ARM64 Chromium launched successfully.")
+            await self.stealth_engine.start()
+            self._stealth_ready = True
+            logger.info("Patchright Chrome stealth engine launched successfully.")
         except Exception as exc:
-            logger.warning("Playwright failed to start; Tier 2 fallback disabled: %s", exc)
-            self._browser = None
+            logger.warning("Patchright stealth engine failed to start; Tier 2 fallback disabled: %s", exc)
+            self._stealth_ready = False
 
     async def close(self) -> None:
-        if self._browser is not None:
-            await self._browser.close()
-            self._browser = None
-        if self._playwright is not None:
-            await self._playwright.stop()
-            self._playwright = None
+        await self.stealth_engine.close()
+        self._stealth_ready = False
 
     async def _fetch_tier1(
         self,
@@ -121,12 +130,30 @@ class ScraperEngine:
         max_file_size_mb: float,
     ) -> Tuple[Optional[str], Optional[int], int, str, Optional[str], bool]:
         """
-        Tier 1 fetch using curl_cffi with Chrome TLS impersonation.
+        Tier 1 fetch using curl_cffi with Chrome TLS impersonation and cached AWS WAF clearance cookies.
         Returns: (body_text, status_code, bytes_downloaded, content_type, warning, should_escalate)
         """
+        domain = urlparse(url).netloc.lower()
+        clearance = self.waf_store.get(domain, self.proxy_url)
+
+        req_headers = {"User-Agent": clearance.user_agent} if clearance else None
+        req_cookies = clearance.cookies if clearance else None
+        proxies = (
+            {"http": self.proxy_url, "https": self.proxy_url}
+            if self.proxy_url
+            else None
+        )
+
         try:
             async with AsyncSession(impersonate="chrome") as session:
-                response = await session.get(url, timeout=15, allow_redirects=True)
+                response = await session.get(
+                    url,
+                    timeout=15,
+                    allow_redirects=True,
+                    headers=req_headers,
+                    cookies=req_cookies,
+                    proxies=proxies,
+                )
         except Exception as exc:
             return None, None, 0, "", f"Tier 1 network error: {exc}", True
 
@@ -138,9 +165,17 @@ class ScraperEngine:
 
         # Check WAF / Firewall status first
         waf_action, waf_msg = inspect_waf_status(status_code, headers)
+        amzn_action = headers.get("x-amzn-waf-action", headers.get("X-Amzn-Waf-Action", "")).lower()
+
         if waf_action == "block":
+            # If a previously cached token expired (403, non-CAPTCHA), invalidate and refresh via Tier 2 once
+            if clearance and status_code == 403 and amzn_action != "captcha":
+                self.waf_store.invalidate(domain, self.proxy_url)
+                return None, status_code, byte_count, content_type, "Cached WAF token rejected (403); refreshing via Tier 2.", True
             return None, status_code, byte_count, content_type, waf_msg, False
+
         if waf_action == "escalate":
+            self.waf_store.invalidate(domain, self.proxy_url)
             return None, status_code, byte_count, content_type, waf_msg, True
 
         # Check blocked media types and size budget
@@ -160,48 +195,29 @@ class ScraperEngine:
         max_file_size_mb: float,
     ) -> Tuple[Optional[str], Optional[int], int, Optional[str]]:
         """
-        Tier 2 fetch using an isolated Playwright Chromium context.
+        Tier 2 fetch using Patchright Chrome with AWS WAF challenge waiting and session caching.
         Returns: (rendered_html, status_code, bytes_downloaded, warning)
         """
-        if not self.playwright_available or self._browser is None:
-            return None, None, 0, "Tier 2 Playwright is unavailable."
+        if not self.playwright_available:
+            return None, None, 0, "Tier 2 Patchright stealth engine is unavailable."
 
-        context = await self._browser.new_context(
-            viewport={"width": 1280, "height": 800},
-            locale="en-US",
-        )
         try:
-            page = await context.new_page()
-
-            # Block heavy non-text assets to save bandwidth and speed up rendering
-            await page.route(
-                "**/*",
-                lambda route: route.abort()
-                if route.request.resource_type in ("image", "media", "font")
-                else route.continue_(),
+            stealth_res = await self.stealth_engine.fetch_and_clear(
+                url=url,
+                timeout_ms=self.settings.playwright_timeout_ms,
+                challenge_wait_sec=15.0,
+                manual_captcha_wait_sec=self.manual_captcha_wait_sec,
             )
 
-            response = await page.goto(
-                url,
-                wait_until="domcontentloaded",
-                timeout=self.settings.playwright_timeout_ms,
-            )
+            status_code = stealth_res["status_code"] or None
+            if stealth_res["warning"]:
+                return None, status_code, 0, f"Tier 2 blocked: {stealth_res['warning']}"
 
-            # Allow JS frameworks or WAF proof-of-work challenges to settle
-            try:
-                await page.wait_for_load_state("networkidle", timeout=8000)
-            except Exception:
-                await page.wait_for_timeout(1500)
+            if status_code in (403, 429):
+                _, waf_msg = inspect_waf_status(status_code, {})
+                return None, status_code, 0, f"Tier 2 blocked: {waf_msg}"
 
-            status_code = response.status if response else None
-            headers = await response.all_headers() if response else {}
-
-            if status_code is not None:
-                waf_action, waf_msg = inspect_waf_status(status_code, headers)
-                if waf_action == "block":
-                    return None, status_code, 0, f"Tier 2 blocked: {waf_msg}"
-
-            html = await page.content()
+            html = stealth_res["html"]
             byte_count = len(html.encode("utf-8"))
 
             size_warning = check_size_budget(byte_count, max_file_size_mb)
@@ -210,9 +226,7 @@ class ScraperEngine:
 
             return html, status_code, byte_count, None
         except Exception as exc:
-            return None, None, 0, f"Tier 2 Playwright error: {exc}"
-        finally:
-            await context.close()
+            return None, None, 0, f"Tier 2 Patchright error: {exc}"
 
     async def scrape_url(
         self,
@@ -226,7 +240,7 @@ class ScraperEngine:
         except SecurityError as exc:
             return ScrapeResponse(url=url, tier_used="NONE", warning=str(exc))
 
-        # 2. Tier 1 attempt (curl_cffi)
+        # 2. Tier 1 attempt (curl_cffi + cached AWS WAF cookies)
         body, status_code, byte_count, content_type, t1_warning, should_escalate = await self._fetch_tier1(
             url, max_file_size_mb
         )
@@ -282,7 +296,7 @@ class ScraperEngine:
                 return result
             should_escalate = True
 
-        # 3. Tier 2 fallback (Playwright ARM64) if allowed
+        # 3. Tier 2 fallback (Patchright Chrome) if allowed
         if should_escalate and allow_playwright_fallback and self.playwright_available:
             html, t2_status, t2_bytes, t2_warning = await self._fetch_tier2(url, max_file_size_mb)
             if html is not None:
@@ -336,7 +350,7 @@ class ScraperEngine:
         return result
 
     async def crawl(self, req: CrawlRequest) -> CrawlResponse:
-        """Bounded same-domain BFS crawl with polite throttling and page/data budgets."""
+        """Bounded same-domain BFS crawl with randomized jitter and page/data budgets."""
         start_url = str(req.url)
         delay_sec = req.delay_sec if req.delay_sec is not None else self.settings.default_crawl_delay_sec
         max_total_bytes = int(req.max_data_mb * 1024 * 1024)
@@ -376,9 +390,9 @@ class ScraperEngine:
                         visited.add(link)
                         queue.append(link)
 
-            # Polite delay between requests
+            # Randomized polite delay between requests
             if queue and len(pages) < req.max_pages and total_bytes < max_total_bytes and delay_sec > 0:
-                await asyncio.sleep(delay_sec)
+                await jitter_sleep(delay_sec, delay_sec * 1.8)
 
         return CrawlResponse(
             start_url=start_url,
