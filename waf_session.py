@@ -21,6 +21,10 @@ class WafClearance:
     def has_aws_token(self) -> bool:
         return "aws-waf-token" in self.cookies
 
+    @property
+    def has_cf_clearance(self) -> bool:
+        return "cf_clearance" in self.cookies
+
 
 class WafSessionStore:
     """In-memory clearance cache keyed by (domain, proxy_url) so tokens stay bound to one IP."""

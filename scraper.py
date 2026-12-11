@@ -36,12 +36,10 @@ def extract_metadata_and_links(html: str, base_url: str) -> Tuple[str, list[str]
     """Extract page title, deduplicated same-domain links, and JSON-LD blocks using BeautifulSoup (lxml)."""
     soup = BeautifulSoup(html, "lxml")
 
-    # 1. Title
     title = ""
     if soup.title and soup.title.string:
         title = soup.title.string.strip()
 
-    # 2. Same-domain links
     base_domain = urlparse(base_url).netloc.lower()
     seen_links: set[str] = set()
     links: list[str] = []
@@ -57,7 +55,6 @@ def extract_metadata_and_links(html: str, base_url: str) -> Tuple[str, list[str]
                 seen_links.add(absolute_url)
                 links.append(absolute_url)
 
-    # 3. JSON-LD metadata
     json_ld_items: list[dict[str, Any]] = []
     for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
         raw_json = script.string or script.get_text()
@@ -108,17 +105,12 @@ class ScraperEngine:
 
     @property
     def playwright_available(self) -> bool:
-        return self._stealth_ready and self.stealth_engine._context is not None
+        return self._stealth_ready
 
     async def start(self) -> None:
-        """Launch a single persistent Patchright Chrome context for Tier 2 stealth fallback."""
-        try:
-            await self.stealth_engine.start()
-            self._stealth_ready = True
-            logger.info("Patchright Chrome stealth engine launched successfully.")
-        except Exception as exc:
-            logger.warning("Patchright stealth engine failed to start; Tier 2 fallback disabled: %s", exc)
-            self._stealth_ready = False
+        """Mark Patchright ready; Chrome launches lazily on the first Tier 2 request."""
+        self._stealth_ready = True
+        logger.info("Patchright Chrome stealth engine configured (lazy start).")
 
     async def close(self) -> None:
         await self.stealth_engine.close()
@@ -130,7 +122,7 @@ class ScraperEngine:
         max_file_size_mb: float,
     ) -> Tuple[Optional[str], Optional[int], int, str, Optional[str], bool]:
         """
-        Tier 1 fetch using curl_cffi with Chrome TLS impersonation and cached AWS WAF clearance cookies.
+        Tier 1 fetch using curl_cffi with Chrome TLS impersonation and cached AWS WAF / Cloudflare cookies.
         Returns: (body_text, status_code, bytes_downloaded, content_type, warning, should_escalate)
         """
         domain = urlparse(url).netloc.lower()
@@ -159,17 +151,32 @@ class ScraperEngine:
 
         status_code = response.status_code
         headers = dict(response.headers)
-        content_type = headers.get("content-type", headers.get("Content-Type", ""))
+        lower_headers = {k.lower(): v for k, v in headers.items()}
+        content_type = lower_headers.get("content-type", "")
         raw_bytes = response.content or b""
         byte_count = len(raw_bytes)
 
-        # Check WAF / Firewall status first
+        # Detect Cloudflare challenges (403/503 with cf-mitigated header or challenge HTML)
+        cf_mitigated = lower_headers.get("cf-mitigated", "").lower()
+        is_cf_challenge = cf_mitigated == "challenge"
+        if not is_cf_challenge and status_code in (403, 503):
+            snippet = (response.text or "")[:4000]
+            is_cf_challenge = any(
+                marker in snippet
+                for marker in ("_cf_chl_opt", "Just a moment...", "challenges.cloudflare.com")
+            )
+
+        if is_cf_challenge:
+            if clearance:
+                self.waf_store.invalidate(domain, self.proxy_url)
+            return None, status_code, byte_count, content_type, f"Tier 1 hit Cloudflare challenge ({status_code}); escalating to Tier 2.", True
+
+        # Check AWS WAF / Firewall status
         waf_action, waf_msg = inspect_waf_status(status_code, headers)
-        amzn_action = headers.get("x-amzn-waf-action", headers.get("X-Amzn-Waf-Action", "")).lower()
+        amzn_action = lower_headers.get("x-amzn-waf-action", "").lower()
 
         if waf_action == "block":
-            # Escalate Tier 1 403s or AWS WAF CAPTCHA (e.g. HTTP 405) to real Chrome (Tier 2),
-            # since AWS WAF often serves a silent JS challenge or 200 to a real browser.
+            # Escalate Tier 1 403s or AWS WAF CAPTCHA (e.g. HTTP 405) to real Chrome (Tier 2)
             if status_code == 403 or amzn_action == "captcha":
                 if clearance:
                     self.waf_store.invalidate(domain, self.proxy_url)
@@ -197,7 +204,7 @@ class ScraperEngine:
         max_file_size_mb: float,
     ) -> Tuple[Optional[str], Optional[int], int, Optional[str]]:
         """
-        Tier 2 fetch using Patchright Chrome with AWS WAF challenge waiting and session caching.
+        Tier 2 fetch using Patchright Chrome with AWS WAF + Cloudflare clearance and session caching.
         Returns: (rendered_html, status_code, bytes_downloaded, warning)
         """
         if not self.playwright_available:
@@ -242,7 +249,7 @@ class ScraperEngine:
         except SecurityError as exc:
             return ScrapeResponse(url=url, tier_used="NONE", warning=str(exc))
 
-        # 2. Tier 1 attempt (curl_cffi + cached AWS WAF cookies)
+        # 2. Tier 1 attempt (curl_cffi + cached AWS WAF / Cloudflare cookies)
         body, status_code, byte_count, content_type, t1_warning, should_escalate = await self._fetch_tier1(
             url, max_file_size_mb
         )
@@ -392,7 +399,6 @@ class ScraperEngine:
                         visited.add(link)
                         queue.append(link)
 
-            # Randomized polite delay between requests
             if queue and len(pages) < req.max_pages and total_bytes < max_total_bytes and delay_sec > 0:
                 await jitter_sleep(delay_sec, delay_sec * 1.8)
 
